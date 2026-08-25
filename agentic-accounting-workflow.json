@@ -1,0 +1,843 @@
+{
+  "name": "AI Financials \u2013 Gmail+PDF OCR + Chat + Sheets \u2192 Financial Statements (v3)",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "/* Set your Google Sheets spreadsheet ID here.\n   Create a Google Sheet named 'AI Financials' with sheets:\n   Transactions | Income Statement | Balance Sheet | Cash Flow | Equity\n*/\nreturn { json: { SPREADSHEET_ID: \"YOUR_GOOGLE_SHEET_ID_HERE\" } };"
+      },
+      "id": "d1c1eed3-e319-452a-bc57-ccf6e9f90950",
+      "name": "Config (Set Spreadsheet ID)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1280,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {}
+      },
+      "id": "954b191b-81f7-4036-a2ea-71a51c150924",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1408,
+        144
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "messageId": "={{ $json.id }}",
+        "simple": false,
+        "options": {}
+      },
+      "id": "d0062b61-6903-4dbd-88d6-ce48370532df",
+      "name": "Gmail: Get Message (dl attachments)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        -1216,
+        144
+      ],
+      "webhookId": "REPLACE_WITH_GENERATED_WEBHOOK_ID",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "/**\n * Gmail invoice parser (robust)\n * - Requires Gmail \u2192 Get Message (Full), Simplify OFF\n * - Strips HTML, markdown/asterisks, normalizes whitespace\n * - Prefers Invoice Date (fallback Due Date)\n * - Extracts Sales Tax total (not per-line rates)\n * - Correct vendor extraction (ignores a top \"Invoice\" line)\n * - Returns raw_preview for quick debugging\n */\n\nfunction asString(x){ return (x === undefined || x === null) ? '' : String(x); }\nfunction decodeB64Url(b64) {\n  try { return Buffer.from(asString(b64).replace(/-/g,'+').replace(/_/g,'/'), 'base64').toString('utf8'); }\n  catch { return ''; }\n}\nfunction stripHtml(html) {\n  const s = asString(html);\n  return s\n    .replace(/<style[\\s\\S]*?<\\/style>/gi,' ')\n    .replace(/<script[\\s\\S]*?<\\/script>/gi,' ')\n    .replace(/<[^>]+>/g,' ')\n    .replace(/&nbsp;/g,' ')\n    .replace(/&amp;/g,'&')\n    .replace(/&lt;/g,'<')\n    .replace(/&gt;/g,'>')\n    .replace(/&quot;/g,'\"')\n    .replace(/&#39;/g,\"'\");\n}\nfunction collectText(msg){\n  const chunks = [];\n  if (msg.subject) chunks.push(msg.subject);\n  if (msg.snippet) chunks.push(msg.snippet);\n  if (msg.textPlain) chunks.push(msg.textPlain);\n  if (msg.text) chunks.push(msg.text);\n  if (msg.textHtml) chunks.push(stripHtml(msg.textHtml));\n  if (msg.body) chunks.push(msg.body);\n  if (msg.payload?.body?.data) chunks.push(decodeB64Url(msg.payload.body.data));\n\n  const headers = Array.isArray(msg.payload?.headers) ? msg.payload.headers : [];\n  const H = Object.fromEntries(headers.map(h => [h.name, h.value]));\n  const from = (H['From'] || H['Sender'] || '').replace(/<.*?>/g,'').trim();\n  const subject = H['Subject'] || msg.subject || '';\n  if (subject) chunks.push(subject);\n\n  function walk(part){\n    if (!part) return;\n    const mt = asString(part.mimeType).toLowerCase();\n    if (mt.includes('text/plain')) chunks.push(decodeB64Url(part.body?.data || ''));\n    else if (mt.includes('text/html')) chunks.push(stripHtml(decodeB64Url(part.body?.data || '')));\n    if (Array.isArray(part.parts)) for (const p of part.parts) walk(p);\n  }\n  walk(msg.payload);\n\n  let raw = chunks.filter(Boolean).join('\\n');\n\n  // Normalize markdown/bold bullets, dashes, stray asterisks, whitespace\n  raw = raw\n    .replace(/\\r/g,'')\n    .replace(/[\u00b7\u2022\u25cf]/g,'- ')\n    .replace(/[\u2013\u2014]/g,'-')\n    .replace(/\\*/g,'')       // remove asterisks around bolded labels/values\n    .replace(/[ \\t]+\\n/g,'\\n')\n    .replace(/\\n{3,}/g,'\\n\\n')\n    .trim();\n\n  return { text: raw, from };\n}\n\nfunction find(re, s){ const m = re.exec(s); return m ? m[1].trim() : null; }\nfunction money(s){\n  if (!s) return 0;\n  const n = Number(String(s).replace(/[^0-9.\\-]/g,''));\n  return Number.isFinite(n) ? n : 0;\n}\nfunction toISO(d){\n  if (!d) return new Date().toISOString().slice(0,10);\n  const s = String(d).trim();\n  let m = /(\\d{4})[-/.](\\d{1,2})[-/.](\\d{1,2})/.exec(s);\n  if (m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;\n  m = /(\\d{1,2})[-/.](\\d{1,2})[-/.](\\d{2,4})/.exec(s);\n  if (m) { const y = m[3].length===2 ? '20'+m[3] : m[3]; return `${y}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`; }\n  m = /([A-Za-z]{3,9})\\s+(\\d{1,2}),\\s*(\\d{2,4})/.exec(s);\n  if (m) {\n    const months = {jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};\n    const mm = months[m[1].slice(0,3).toLowerCase()] || 1;\n    const y = m[3].length===2 ? '20'+m[3] : m[3];\n    return `${y}-${String(mm).padStart(2,'0')}-${m[2].padStart(2,'0')}`;\n  }\n  return new Date().toISOString().slice(0,10);\n}\n\n// === MAIN ===\nconst msg = $json || {};\nconst { text, from } = collectText(msg);\n\n// VENDOR: skip lines that are literally \"Invoice\" or similar; try banner, explicit labels, \"Remit To\", then From\nlet vendor =\n  // Company banner near top, but do NOT capture a lone \"Invoice\" line\n  find(/^\\s*(?!Invoice$)([A-Z][A-Za-z0-9&,\\.\\- ]{3,80})\\n[^\\n]*\\n[^\\n]*\\n(?:[A-Z][a-z]+|Baltimore|New|Los|San)\\b.*\\n/im, text) ||\n  // Explicit label lines\n  find(/(?:Vendor|From|Billed\\s*By)[:\\s]*([^\\n]+)$/im, text) ||\n  // Remit To block (use the first line after label)\n  (function(){ const r = find(/Remit\\s*To:?\\s*([\\s\\S]*?)(?:\\n{2,}|Acct:|Routing:|Bank)/i, text); return r ? r.split('\\n')[0].trim() : null; })() ||\n  from || 'UNKNOWN VENDOR';\n\n// Final cleanup \u2014 remove leading \"Invoice\" and trailing punctuation/whitespace\nvendor = vendor.replace(/^Invoice\\s*/i, '').replace(/[\\s,:;.-]+$/, '').trim();\n\n// INVOICE NUMBER: allow \"Invoice No.:\", \"Invoice #\", \"Invoice Number\"\nlet invoiceNumber =\n  find(/Invoice\\s*(?:No\\.?|#|Number)\\s*[:\\-]*\\s*([A-Z0-9\\-\\/]+)/i, text) ||\n  find(/Inv(?:oice)?\\s*[:\\-]\\s*([A-Z0-9\\-\\/]+)/i, text) ||\n  'EMAIL-' + Date.now();\n\n// DATES: prefer Invoice Date; fallback to Due Date\nconst invDateRaw = find(/Invoice\\s*Date\\s*[:\\-]*\\s*([A-Za-z0-9,\\/\\.\\-\\s]+)/i, text);\nconst dueDateRaw = find(/Due(?:\\s*Date)?\\s*(?:\\([^)]+\\))?\\s*[:\\-]*\\s*([A-Za-z0-9,\\/\\.\\-\\s]+)/i, text);\nconst date = toISO(invDateRaw || dueDateRaw);\n\n// AMOUNT: explicit total variants (avoid \u201ctax rate\u201d noise)\nlet amtStr =\n  find(/Total\\s*Due(?:\\s*\\([A-Z]{3}\\))?\\s*[:\\-]*\\s*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text) ||\n  find(/Amount\\s*Due\\s*[:\\-]*\\s*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text) ||\n  find(/Balance\\s*Due\\s*[:\\-]*\\s*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text) ||\n  find(/Total(?!\\s*Tax)[^A-Za-z0-9]{0,10}([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text);\nlet amount = money(amtStr);\n\n// TAX: prefer the Sales Tax total line; avoid % \u201cTax Rate\u201d\nlet taxStr =\n  find(/Sales\\s*Tax[^\\d\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text) ||\n  find(/\\bTax\\b(?!\\s*Rate)[^\\d\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text);\nlet tax = money(taxStr);\n\n// Fallback math if amount missing\nif (!amount) {\n  const subtotal = money(find(/Subtotal[^\\d\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  const discount = money(find(/Discount[^\\d\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  const shipping = money(find(/(?:Shipping|Freight|Handling|Insurance)[^\\d\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  amount = Math.max(0, subtotal - discount + tax + shipping);\n}\n\n// Currency (e.g., \"Total Due (USD)\"), else default USD\nconst currency = find(/Total\\s*Due\\s*\\(([A-Z]{3})\\)/i, text) || 'USD';\n\n// Description\nconst description = 'Parsed from email (no OCR)';\n\nreturn {\n  json: {\n    source: 'gmail-body',\n    vendor,\n    invoiceNumber,\n    date,\n    currency,\n    description,\n    amount,\n    tax,\n    raw_preview: text.slice(0, 1200)\n  }\n};\n"
+      },
+      "id": "35f9ad47-37af-4570-a255-4d074bfc011f",
+      "name": "Parse Email Text \u2192 Unified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -848,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "var bin = $binary || {}; var keys = []; for (var k in bin) if (bin.hasOwnProperty(k)) keys.push(k);\nfunction lc(x){ return String(x||'').toLowerCase(); }\nfor (var i=0;i<keys.length;i++){\n  var p = bin[keys[i]] || {}; var mt = lc(p.mimeType); var name = lc(p.fileName || p.file_name || '');\n  if ((mt.indexOf('pdf')!==-1 || name.slice(-4)==='.pdf') && p.data){\n    return [{ json: { data: p.data, mimeType: p.mimeType||'application/pdf', fileName: p.fileName||p.file_name||'attachment.pdf' } }];\n  }\n}\nreturn [];"
+      },
+      "id": "8450bc9b-e6f3-4abc-abb9-a2885585a294",
+      "name": "Pick First PDF (Code)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -848,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.ocr.space/parse/image",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "options": {}
+      },
+      "id": "6320ba53-7f92-4d9c-ad34-174aed4185c3",
+      "name": "HTTP (OCR.space)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -640,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "/**\n * Robust OCR text parser for PDF invoices via OCR.space (result JSON)\n * Looks for Total/Amount Due/Balance Due, with fallback math\n */\n\nconst res = $json || {};\nlet text = '';\nif (Array.isArray(res.ParsedResults) && res.ParsedResults[0]?.ParsedText) {\n  text = String(res.ParsedResults[0].ParsedText);\n}\ntext = text.replace(/\\r/g,'').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n');\n\nfunction find(re, s) { const m = re.exec(s); return m ? m[1].trim() : null; }\nfunction parseMoney(s) { if (!s) return 0; const n = Number(String(s).replace(/[^0-9.\\-]/g, '')); return Number.isFinite(n) ? n : 0; }\nfunction toISO(d) {\n  if (!d) return new Date().toISOString().slice(0,10);\n  const s = String(d).trim();\n  let m = /(\\d{4})[-\\/.](\\d{1,2})[-\\/.](\\d{1,2})/.exec(s);\n  if (m) return `${m[1]}-${String(m[2]).padStart(2,'0')}-${String(m[3]).padStart(2,'0')}`;\n  m = /(\\d{1,2})[-\\/.](\\d{1,2})[-\\/.](\\d{2,4})/.exec(s);\n  if (m) { const yyyy = m[3].length===2?('20'+m[3]):m[3]; return `${yyyy}-${String(m[1]).padStart(2,'0')}-${String(m[2]).padStart(2,'0')}`; }\n  m = /([A-Za-z]{3,9})\\s+(\\d{1,2}),\\s*(\\d{2,4})/.exec(s);\n  if (m) { const months={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12}; const mm=months[m[1].slice(0,3).toLowerCase()]||1; const yyyy=m[3].length===2?('20'+m[3]):m[3]; return `${yyyy}-${String(mm).padStart(2,'0')}-${String(m[2]).padStart(2,'0')}`; }\n  return new Date().toISOString().slice(0,10);\n}\n\n// Vendor: first uppercase line before 'INVOICE' or explicit label\nlet vendor = find(/^(.*?)(?:\\n|$).*?(?:invoice|receipt)/i, text)\n          || find(/(?:Vendor|From|Billed\\s*By)[:\\s]*([^\\n]+)/i, text)\n          || 'UNKNOWN VENDOR';\n\nlet invoiceNumber = find(/(?:Invoice\\s*(?:#|No\\.?|Number)?)[:\\s]*([A-Z0-9\\-\\/]+)/i, text) || ('PDF-' + Date.now());\nlet date = toISO(\n  find(/(?:Invoice\\s*Date|Date)[:\\s]*([A-Za-z0-9,\\/\\.\\-\\s]+)/i, text)\n  || find(/Due\\s*(?:Date)?[:\\s]*([A-Za-z0-9,\\/\\.\\-\\s]+)/i, text)\n);\n\n// Try explicit totals first\nlet amountStr =\n    find(/Total\\s*Due[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text)\n || find(/Amount\\s*Due[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text)\n || find(/Balance\\s*Due[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text)\n || find(/Total[^A-Za-z0-9]{0,10}([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)(?!\\s*tax)/i, text);\nlet amount = parseMoney(amountStr);\n\n// Fallback math\nif (!amount) {\n  const subtotal = parseMoney(find(/Subtotal[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  const tax = parseMoney(find(/(?:Sales\\s*Tax|Tax)[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  const discount = parseMoney(find(/Discount[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  const shipping = parseMoney(find(/(?:Shipping|Freight|Handling|Insurance)[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text));\n  amount = Math.max(0, subtotal - discount + tax + shipping);\n}\n\nconst currency = find(/(?:Currency|Total\\s*Due\\s*\\()([A-Z]{3})\\)/i, text) || 'USD';\nconst description = 'Parsed from PDF OCR';\n\nconst taxVal = parseMoney(find(/(?:Tax|Sales\\s*Tax)[^0-9\\-]*([\\$\u20ac\u00a3]?\\s?-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})?)/i, text)) || 0;\n\nreturn { json: { source: 'gmail-pdf', vendor, invoiceNumber, date, currency, description, amount, tax: taxVal } };\n"
+      },
+      "id": "2b9dc7ca-39d2-4335-907c-d56c95784966",
+      "name": "Parse OCR \u2192 Unified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-finance-chat",
+        "options": {}
+      },
+      "id": "eb8f4948-530e-4ec3-85c6-41f112f19a00",
+      "name": "Webhook (Chat)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1472,
+        432
+      ],
+      "webhookId": "REPLACE_WITH_GENERATED_WEBHOOK_ID"
+    },
+    {
+      "parameters": {
+        "jsCode": "var b = $json || {};\nif (b.vendor || b.invoiceNumber || b.amount) {\n  function iso(d){function t(){var n=new Date();var m=('0'+(n.getMonth()+1)).slice(-2);var d=('0'+n.getDate()).slice(-2);return n.getFullYear()+'-'+m+'-'+d;} if(!d) return t(); var s=String(d); var m=/(\\d{4})-(\\d{2})-(\\d{2})/.exec(s); if(m) return m[1]+'-'+m[2]+'-'+m[3]; m=/(\\d{1,2})\\/(\\d{1,2})\\/(\\d{2,4})/.exec(s); if(m){ var mm=('0'+m[1]).slice(-2), dd=('0'+m[2]).slice(-2); var yyyy=m[3].length===2?('20'+m[3]):m[3]; return yyyy+'-'+mm+'-'+dd;} return t();}\n  function amt(v){ if(v==null) return 0; var n=Number(String(v).replace(/[,$\\s]/g,'')); return isFinite(n)?n:0; }\n  return { json: { source:'chat', vendor: b.vendor||'UNKNOWN VENDOR', invoiceNumber: b.invoiceNumber||('CHAT-'+Date.now()), date: iso(b.date), currency: b.currency||'USD', description: b.description||'Chat entry', amount: amt(b.amount), tax: 0 } };\n}\nvar t = (b.text||b.body||'').toString().split(',');\nfunction v(i){ return (t[i]||'').trim(); }\nfunction iso2(d){function t(){var n=new Date();var m=('0'+(n.getMonth()+1)).slice(-2);var d=('0'+n.getDate()).slice(-2);return n.getFullYear()+'-'+m+'-'+d;} if(!d) return t(); var s=String(d); var m=/(\\d{4})-(\\d{2})-(\\d{2})/.exec(s); if(m) return m[1]+'-'+m[2]+'-'+m[3]; m=/(\\d{1,2})\\/(\\d{1,2})\\/(\\d{2,4})/.exec(s); if(m){ var mm=('0'+m[1]).slice(-2), dd=('0'+m[2]).slice(-2); var yyyy=m[3].length===2?('20'+m[3]):m[3]; return yyyy+'-'+mm+'-'+dd;} return t();}\nfunction amt2(x){ var n=Number(String(x).replace(/[,$\\s$]/g,'')); return isFinite(n)?n:0; }\nreturn { json: { source:'chat', vendor: v(0)||'UNKNOWN VENDOR', invoiceNumber: v(1)||('CHAT-'+Date.now()), date: iso2(v(2)), currency: v(3)||'USD', description: v(4)||'Chat entry', amount: amt2(v(5)), tax: 0 } };"
+      },
+      "id": "a9f082da-0111-476e-b595-cd6adc2bdd6d",
+      "name": "Parse Chat \u2192 Unified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1056,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sheets-intake",
+        "options": {}
+      },
+      "id": "0b9d53b3-f035-47de-b8c5-a6a8240f7dc3",
+      "name": "Webhook (Sheets Intake)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1280,
+        768
+      ],
+      "webhookId": "REPLACE_WITH_GENERATED_WEBHOOK_ID"
+    },
+    {
+      "parameters": {
+        "jsCode": "var r=$json; function iso(d){function t(){var n=new Date();var m=('0'+(n.getMonth()+1)).slice(-2);var d=('0'+n.getDate()).slice(-2);return n.getFullYear()+'-'+m+'-'+d;} if(!d) return t(); var s=String(d); var m=/(\\d{4})-(\\d{2})-(\\d{2})/.exec(s); if(m) return m[1]+'-'+m[2]+'-'+m[3]; m=/(\\d{1,2})\\/(\\d{1,2})\\/(\\d{2,4})/.exec(s); if(m){ var mm=('0'+m[1]).slice(-2), dd=('0'+m[2]).slice(-2); var yyyy=m[3].length===2?('20'+m[3]):m[3]; return yyyy+'-'+mm+'-'+dd; } return t();}\nfunction amt(v){ if(v==null) return 0; var n=Number(String(v).replace(/[,$\\s]/g,'')); return isFinite(n)?n:0; }\nreturn { json: { source:'sheets', vendor:r.vendor||r.Vendor||'UNKNOWN VENDOR', invoiceNumber:r.invoiceNumber||r.Invoice||('SHEET-'+Date.now()), date: iso(r.date||r.Date), currency: r.currency||r.Currency||'USD', description: r.description||r.Description||'Sheet intake', amount: amt(r.amount||r.Amount), tax: amt(r.tax||r.Tax)||0 } };"
+      },
+      "id": "e7f14fe7-7b5b-4b99-9210-8bb8cc9979b6",
+      "name": "Parse Sheets Webhook \u2192 Unified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1056,
+        768
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "2b4ea692-d6a6-402b-8938-74afd947cec4",
+      "name": "Merge (Any Trigger)",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [
+        -768,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "var x=$json; function iso(d){function t(){var n=new Date();var m=('0'+(n.getMonth()+1)).slice(-2);var d=('0'+n.getDate()).slice(-2);return n.getFullYear()+'-'+m+'-'+d;} if(!d)return t(); var s=String(d); var m=/(\\d{4})-(\\d{2})-(\\d{2})/.exec(s); if(m)return m[1]+'-'+m[2]+'-'+m[3]; m=/(\\d{1,2})\\/(\\d{1,2})\\/(\\d{2,4})/.exec(s); if(m){ var mm=('0'+m[1]).slice(-2), dd=('0'+m[2]).slice(-2); var yyyy=m[3].length===2?('20'+m[3]):m[3]; return yyyy+'-'+mm+'-'+dd;} return t(); }\nfunction amt(v){ if(v==null) return 0; var n=Number(String(v).replace(/[,$\\s]/g,'')); return isFinite(n)?n:0; }\nvar out = { source: x.source||'unknown', vendor: x.vendor||'UNKNOWN VENDOR', invoiceNumber: x.invoiceNumber||('SRC-'+Date.now()), date: iso(x.date), currency: x.currency||'USD', description: x.description||'Expense', amount: amt(x.amount), tax: amt(x.tax||0) };\nvar desc = (out.description||'').toLowerCase(); var vendor = (out.vendor||'').toLowerCase();\nvar debit = 'Expenses:Uncategorized'; var credit = 'Cash'; var category = 'Operating Expense';\nif (desc.indexOf('rent')!==-1) debit='Expenses:Rent';\nelse if (desc.indexOf('coffee')!==-1 || vendor.indexOf('starbucks')!==-1) debit='Expenses:Office:Meals';\nelse if (desc.indexOf('office')!==-1 || desc.indexOf('supplies')!==-1) debit='Expenses:Office:Supplies';\nelse if (desc.indexOf('software')!==-1 || desc.indexOf('subscription')!==-1) debit='Expenses:Software';\nelse if (desc.indexOf('payroll')!==-1 || desc.indexOf('salary')!==-1) { debit='Expenses:Payroll'; category='Operating Expense'; }\nif (out.amount < 0) { credit = 'Revenue:Sales'; debit = 'Cash'; category = 'Revenue'; out.amount = Math.abs(out.amount); }\nout.debit = debit; out.credit = credit; out.category = category; return { json: out };"
+      },
+      "id": "8f57b158-f859-47a2-966b-253d9d4b6d38",
+      "name": "Normalize + Categorize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -560,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Transactions",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=0"
+        },
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "Date",
+              "fieldValue": "={{$json.date}}"
+            },
+            {
+              "fieldId": "Vendor",
+              "fieldValue": "={{$json.vendor}}"
+            },
+            {
+              "fieldId": "Invoice #",
+              "fieldValue": "={{$json.invoiceNumber}}"
+            },
+            {
+              "fieldId": "Description",
+              "fieldValue": "={{$json.description}}"
+            },
+            {
+              "fieldId": "Currency",
+              "fieldValue": "={{$json.currency}}"
+            },
+            {
+              "fieldId": "Amount",
+              "fieldValue": "={{$json.amount}}"
+            },
+            {
+              "fieldId": "Tax",
+              "fieldValue": "={{$json.tax}}"
+            },
+            {
+              "fieldId": "Debit",
+              "fieldValue": "={{$json.debit}}"
+            },
+            {
+              "fieldId": "Credit",
+              "fieldValue": "={{$json.credit}}"
+            },
+            {
+              "fieldId": "Category",
+              "fieldValue": "={{$json.category}}"
+            },
+            {
+              "fieldId": "Source",
+              "fieldValue": "={{$json.source}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "94fb61e5-b1bc-4756-9dcb-b6ccce6dc94f",
+      "name": "Sheets: Append \u2192 Transactions",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        -320,
+        416
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Transactions",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=0"
+        },
+        "options": {
+          "outputFormatting": {
+            "values": {
+              "general": "UNFORMATTED_VALUE",
+              "date": "FORMATTED_STRING"
+            }
+          }
+        }
+      },
+      "id": "e94e4c89-2c24-4541-a54c-7f6125a40e01",
+      "name": "Sheets: Read \u2192 Transactions",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        -96,
+        416
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build aggregated financial statement rows from Transactions.\n// This node should receive ALL transaction rows from \"Read Transactions\".\n\n// Helper: safe number parser (handles strings like \"1,114.50\" or empty values)\nfunction toAmount(v) {\n  if (v === null || v === undefined) return 0;\n  if (typeof v === 'number') return v;\n  const cleaned = String(v).replace(/[^0-9.\\-]/g, '');\n  const n = Number(cleaned);\n  return Number.isFinite(n) ? n : 0;\n}\n\n// Helper: normalize text for comparisons\nfunction norm(v) {\n  return (v || '').toString().toLowerCase().trim();\n}\n\nconst txns = items.map(i => i.json);\n\n// If there are no transactions, return zeros\nif (!txns.length) {\n  const today = new Date().toISOString().slice(0, 10);\n  const zero = 0;\n\n  return [\n    {\n      json: {\n        date: today,\n        incomeRow: {\n          Date: today,\n          Revenue: zero,\n          COGS: zero,\n          OperatingExpense: zero,\n          OtherIncome: zero,\n          OtherExpense: zero,\n          NetIncome: zero,\n        },\n        balanceRow: {\n          Date: today,\n          Cash: zero,\n          AccountsReceivable: zero,\n          Inventory: zero,\n          FixedAssets: zero,\n          AccountsPayable: zero,\n          OtherLiabilities: zero,\n          Equity: zero,\n        },\n        cashflowRow: {\n          Date: today,\n          CashFromOperations: zero,\n          CashFromInvesting: zero,\n          CashFromFinancing: zero,\n          NetCashChange: zero,\n          EndingCash: zero,\n        },\n        equityRow: {\n          Date: today,\n          BeginningEquity: zero,\n          NetIncome: zero,\n          OwnerContributions: zero,\n          OwnerDistributions: zero,\n          EndingEquity: zero,\n        },\n      },\n    },\n  ];\n}\n\n// \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n// 1) AGGREGATE FROM TRANSACTIONS\n// \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n// Income statement buckets\nlet revenue = 0;\nlet cogs = 0;\nlet opEx = 0;\nlet otherIncome = 0;\nlet otherExpense = 0;\n\n// Balance sheet approximations\nlet cash = 0;\nlet accountsReceivable = 0;    // unused v1, stays 0\nlet inventory = 0;             // unused v1, stays 0\nlet fixedAssets = 0;           // unused v1, stays 0\nlet accountsPayable = 0;\nlet otherLiabilities = 0;\n\n// Cash flow (we'll tie to NetIncome + simple cash changes)\nlet cashFromOperations = 0;\nlet cashFromInvesting = 0;\nlet cashFromFinancing = 0;\n\n// Equity components\nlet beginningEquity = 0;       // v1: assume 0 for snapshot\nlet ownerContributions = 0;\nlet ownerDistributions = 0;\n\n// We\u2019ll use the last transaction date as the statement date\nlet lastDate = null;\n\nfor (const row of txns) {\n  const amt = toAmount(row.Amount ?? row.amount);\n  const tax = toAmount(row.Tax ?? row.tax);\n  const debit = norm(row.Debit ?? row.debit);\n  const credit = norm(row.Credit ?? row.credit);\n  const cat = norm(row.Category ?? row.category);\n  const dateRaw = row.Date ?? row.date;\n\n  // Track the last (most recent) date we see\n  if (dateRaw) {\n    lastDate = dateRaw;\n  }\n\n  // \u2500\u2500 Income statement classification by Category \u2500\u2500\n  // You can refine these strings as you use more nuanced categories.\n  if (cat.includes('revenue') || cat.includes('sales')) {\n    revenue += amt;\n  } else if (cat.includes('cogs') || cat.includes('cost of goods')) {\n    cogs += amt;\n  } else if (cat.includes('operating expense') || cat === 'expense' || cat.includes('operating')) {\n    opEx += amt;\n  } else if (cat.includes('other income')) {\n    otherIncome += amt;\n  } else if (cat.includes('other expense')) {\n    otherExpense += amt;\n  } else {\n    // Default bucket: treat unknown as operating expense\n    opEx += amt;\n  }\n\n  // \u2500\u2500 Cash + Accounts Payable approximations from Debit/Credit \u2500\u2500\n  // Very simplified: if Cash is credited \u2192 cash goes down; if debited \u2192 cash up\n  if (debit.includes('cash')) {\n    cash += amt;\n  }\n  if (credit.includes('cash')) {\n    cash -= amt;\n  }\n\n  // Accounts Payable\n  if (credit.includes('accounts payable')) {\n    accountsPayable += amt;\n  }\n  if (debit.includes('accounts payable')) {\n    accountsPayable -= amt;\n  }\n\n  // Owner contributions / distributions by account naming convention (optional)\n  if (credit.includes('owner equity') || credit.includes('capital')) {\n    ownerContributions += amt;\n  }\n  if (debit.includes('owner draw') || debit.includes('distribution')) {\n    ownerDistributions += amt;\n  }\n}\n\n// If lastDate is not set, default to today\nconst statementDate = lastDate\n  ? new Date(lastDate).toISOString().slice(0, 10)\n  : new Date().toISOString().slice(0, 10);\n\n// Net income (simple v1)\nconst netIncome = revenue - cogs - opEx + otherIncome - otherExpense;\n\n// Cash flow v1: assume all net income is operating cash\ncashFromOperations = netIncome;\n// In v1, leave investing/financing as 0\nconst netCashChange = cashFromOperations + cashFromInvesting + cashFromFinancing;\nconst endingCash = cash; // from our cash approximation above\n\n// Equity v1: tie to simple equation\n// Equity = Assets - Liabilities\nconst assetsTotal = cash + accountsReceivable + inventory + fixedAssets;\nconst liabilitiesTotal = accountsPayable + otherLiabilities;\nconst equity = assetsTotal - liabilitiesTotal;\n\n// Ending equity using a simple rollforward\nconst endingEquity = beginningEquity + netIncome + ownerContributions - ownerDistributions;\n\n// \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n// 2) BUILD ROW OBJECTS FOR EACH STATEMENT\n// \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\nconst incomeRow = {\n  Date: statementDate,\n  Revenue: revenue,\n  COGS: cogs,\n  OperatingExpense: opEx,\n  OtherIncome: otherIncome,\n  OtherExpense: otherExpense,\n  NetIncome: netIncome,\n};\n\nconst balanceRow = {\n  Date: statementDate,\n  Cash: endingCash,\n  AccountsReceivable: accountsReceivable,\n  Inventory: inventory,\n  FixedAssets: fixedAssets,\n  AccountsPayable: accountsPayable,\n  OtherLiabilities: otherLiabilities,\n  Equity: equity,\n};\n\nconst cashflowRow = {\n  Date: statementDate,\n  CashFromOperations: cashFromOperations,\n  CashFromInvesting: cashFromInvesting,\n  CashFromFinancing: cashFromFinancing,\n  NetCashChange: netCashChange,\n  EndingCash: endingCash,\n};\n\nconst equityRow = {\n  Date: statementDate,\n  BeginningEquity: beginningEquity,\n  NetIncome: netIncome,\n  OwnerContributions: ownerContributions,\n  OwnerDistributions: ownerDistributions,\n  EndingEquity: endingEquity,\n};\n\n// n8n expects an array of items\nreturn [\n  {\n    json: {\n      date: statementDate,\n      incomeRow,\n      balanceRow,\n      cashflowRow,\n      equityRow,\n    },\n  },\n];\n"
+      },
+      "id": "e0228d44-0182-47c7-aa49-cdf49f3c5f6a",
+      "name": "Build Financial Statements (Code)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        128,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 985401582,
+          "mode": "list",
+          "cachedResultName": "Income Statement",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=985401582"
+        },
+        "columnToMatchOn": "Date",
+        "valueToMatchOn": "={{ $json.date }}",
+        "fieldsUi": {
+          "values": [
+            {
+              "column": "newColumn",
+              "columnName": "Revenue",
+              "fieldValue": "={{ $json.incomeRow.Revenue }}"
+            },
+            {
+              "column": "newColumn",
+              "columnName": "COGS",
+              "fieldValue": "={{ $json.incomeRow.COGS }}"
+            },
+            {
+              "column": "newColumn",
+              "columnName": "Operating Expenses",
+              "fieldValue": "={{ $json.incomeRow.OperatingExpense }}"
+            },
+            {
+              "column": "newColumn",
+              "columnName": "Net Income",
+              "fieldValue": "={{ $json.incomeRow.NetIncome }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "2b6cf3e0-05f1-4ea3-a2b5-6b7d3e6f5ae7",
+      "name": "Sheets: Write \u2192 Income Statement",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        368,
+        336
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 797321057,
+          "mode": "list",
+          "cachedResultName": "Balance Sheet",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=797321057"
+        },
+        "columnToMatchOn": "Date",
+        "valueToMatchOn": "={{ $json.date }}",
+        "fieldsUi": {
+          "values": [
+            {
+              "column": "Cash",
+              "fieldValue": "={{ $json.balanceRow.Cash }}"
+            },
+            {
+              "column": "AccountsReceivable",
+              "fieldValue": "={{ $json.balanceRow.AccountsReceivable }}"
+            },
+            {
+              "column": "Inventory",
+              "fieldValue": "={{ $json.balanceRow.Inventory }}"
+            },
+            {
+              "column": "FixedAssets",
+              "fieldValue": "={{ $json.balanceRow.FixedAssets }}"
+            },
+            {
+              "column": "AccountsPayable",
+              "fieldValue": "={{ $json.balanceRow.AccountsPayable }}"
+            },
+            {
+              "column": "OtherLiabilities",
+              "fieldValue": "={{ $json.balanceRow.OtherLiabilities }}"
+            },
+            {
+              "column": "Equity",
+              "fieldValue": "={{ $json.balanceRow.Equity }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "9366585f-719d-4316-a8f4-b5c4514086f0",
+      "name": "Sheets: Write \u2192 Balance Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        368,
+        480
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 772449267,
+          "mode": "list",
+          "cachedResultName": "Cash Flow ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=772449267"
+        },
+        "columnToMatchOn": "Date",
+        "valueToMatchOn": "={{ $json.date }}",
+        "fieldsUi": {
+          "values": [
+            {
+              "column": "CashFromOperations",
+              "fieldValue": "={{ $json.cashflowRow.CashFromOperations }}"
+            },
+            {
+              "column": "CashFromInvesting",
+              "fieldValue": "={{ $json.cashflowRow.CashFromInvesting }}"
+            },
+            {
+              "column": "CashFromFinancing",
+              "fieldValue": "={{ $json.cashflowRow.CashFromFinancing }}"
+            },
+            {
+              "column": "NetCashChange",
+              "fieldValue": "={{ $json.cashflowRow.NetCashChange }}"
+            },
+            {
+              "column": "EndingCash",
+              "fieldValue": "={{ $json.cashflowRow.EndingCash }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8c84eda3-7a77-41fa-846f-f347fad7695e",
+      "name": "Sheets: Write \u2192 Cash Flow",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        368,
+        624
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -1264,
+        496
+      ],
+      "id": "3e4bd584-ef7e-4498-a9d9-43c850c6af30",
+      "name": "When chat message received",
+      "webhookId": "REPLACE_WITH_GENERATED_WEBHOOK_ID"
+    },
+    {
+      "parameters": {
+        "jsCode": "// FILTER: Keep likely invoice emails, drop everything else\n\nconst email = $json;\n\nconst subject = (email.subject || \"\").toLowerCase();\nconst body =\n  (email.snippet || email.textPlain || email.textHtml || \"\").toLowerCase();\n\n// Combine for matching\nconst text = subject + \"\\n\" + body;\n\n// Keywords indicating billing / invoices\nconst invoiceWords = [\n  \"invoice\",\n  \"bill\",\n  \"billing\",\n  \"statement\",\n  \"amount due\",\n  \"total due\",\n  \"receipt\",\n  \"payment due\",\n  \"balance due\"\n];\n\n// \u2705 Rule 1: if subject/body contains an invoice keyword \u2192 KEEP\nconst hasInvoiceWord = invoiceWords.some((w) => text.includes(w));\n\n// \u2705 Rule 2 (fallback): if the body has a money pattern, also KEEP\n// (this will help catch emails where they say \"Total: $1,234.50\"\n// but don't literally say \"invoice\")\nconst moneyRegex = /\\$?\\s*\\d{1,3}(?:,\\d{3})*(?:\\.\\d{2})/;\nconst hasMoney = moneyRegex.test(body);\n\n// If it matches either condition, let it through\nif (hasInvoiceWord || hasMoney) {\n  return [{ json: email }];\n}\n\n// Otherwise, drop it (workflow ends for this email)\nreturn [];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1040,
+        144
+      ],
+      "id": "ebde3dfd-8431-4291-a7ff-45a8408c972f",
+      "name": "Code in JavaScript1"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4",
+          "mode": "list",
+          "cachedResultName": "AI Accounting Ledger",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 750574670,
+          "mode": "list",
+          "cachedResultName": "Equity",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1NEzVJmwPhNglM67_y0PuXZwFkiRBQB7Y1ZxK5C0iwK4/edit#gid=750574670"
+        },
+        "columnToMatchOn": "Date",
+        "valueToMatchOn": "={{ $json.date }}",
+        "fieldsUi": {
+          "values": [
+            {
+              "column": "BeginningEquity",
+              "fieldValue": "={{ $json.equityRow.BeginningEquity }}"
+            },
+            {
+              "column": "NetIncome",
+              "fieldValue": "={{ $json.equityRow.NetIncome }}"
+            },
+            {
+              "column": "OwnerContributions",
+              "fieldValue": "={{ $json.equityRow.OwnerContributions }}"
+            },
+            {
+              "column": "OwnerDistributions",
+              "fieldValue": "={{ $json.equityRow.OwnerDistributions }}"
+            },
+            {
+              "column": "EndingEquity",
+              "fieldValue": "={{ $json.equityRow.EndingEquity }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ab5f503a-0a89-4b1a-ad44-26927f0fee79",
+      "name": "Sheets: Write \u2192 Equity",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 3,
+      "position": [
+        368,
+        800
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Gmail: Get Message (dl attachments)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Get Message (dl attachments)": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick First PDF (Code)": {
+      "main": [
+        [
+          {
+            "node": "HTTP (OCR.space)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP (OCR.space)": {
+      "main": [
+        [
+          {
+            "node": "Parse OCR \u2192 Unified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook (Chat)": {
+      "main": [
+        []
+      ]
+    },
+    "Webhook (Sheets Intake)": {
+      "main": [
+        [
+          {
+            "node": "Parse Sheets Webhook \u2192 Unified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Email Text \u2192 Unified": {
+      "main": [
+        [
+          {
+            "node": "Merge (Any Trigger)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OCR \u2192 Unified": {
+      "main": [
+        [
+          {
+            "node": "Merge (Any Trigger)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Chat \u2192 Unified": {
+      "main": [
+        [
+          {
+            "node": "Merge (Any Trigger)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Sheets Webhook \u2192 Unified": {
+      "main": [
+        [
+          {
+            "node": "Merge (Any Trigger)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge (Any Trigger)": {
+      "main": [
+        [
+          {
+            "node": "Normalize + Categorize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize + Categorize": {
+      "main": [
+        [
+          {
+            "node": "Sheets: Append \u2192 Transactions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheets: Append \u2192 Transactions": {
+      "main": [
+        [
+          {
+            "node": "Sheets: Read \u2192 Transactions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheets: Read \u2192 Transactions": {
+      "main": [
+        [
+          {
+            "node": "Build Financial Statements (Code)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Financial Statements (Code)": {
+      "main": [
+        [
+          {
+            "node": "Sheets: Write \u2192 Income Statement",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sheets: Write \u2192 Balance Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sheets: Write \u2192 Cash Flow",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sheets: Write \u2192 Equity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When chat message received": {
+      "main": [
+        [
+          {
+            "node": "Parse Chat \u2192 Unified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript1": {
+      "main": [
+        [
+          {
+            "node": "Parse Email Text \u2192 Unified",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Pick First PDF (Code)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "5e1280c1-7e2a-4fa8-96ec-be9bbcb86f17",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "REPLACE_WITH_YOUR_INSTANCE_ID"
+  },
+  "nodeGroups": [],
+  "id": "REPLACE_WITH_YOUR_WORKFLOW_ID",
+  "tags": []
+}
